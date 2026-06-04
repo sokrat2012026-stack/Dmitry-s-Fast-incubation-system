@@ -1,0 +1,281 @@
+#include <Wire.h>                 // Библиотека для I2C шины (подключение датчиков)
+#include <BlynkSimpleEsp32.h>     // Blynk для ESP32 (облачное управление)
+#include <Adafruit_SHT31.h>       // Датчик температуры и влажности SHT31
+#include <Adafruit_SCD40.h>       // Датчик CO2 SCD40
+#include <ESP32Servo.h>           // Управление сервоприводом (механика лотков)
+
+// ==================== КОНФИГУРАЦИЯ BLYNK ====================
+// ВНИМАНИЕ: Замените эти значения на свои из приложения Blynk!
+#define BLYNK_TEMPLATE_ID "YourTemplateID"      // ID шаблона устройства
+#define BLYNK_DEVICE_NAME "YourDeviceName"      // Имя устройства
+#define BLYNK_AUTH_TOKEN "YourAuthToken"        // Токен авторизации
+
+// Настройки Wi-Fi (обязательно изменить под свою сеть)
+char ssid[] = "YourWiFiSSID";      // Имя Wi-Fi сети
+char pass[] = "YourWiFiPassword";  // Пароль от Wi-Fi
+
+// ==================== НАСТРОЙКА ПИНОВ ====================
+#define HEATER_PIN 4      // GPIO4 - ШИМ выход для управления ТЭНом (нагрев)
+#define HUMIDIFIER_PIN 5  // GPIO5 - ШИМ выход для увлажнителя
+#define SERVO_PIN 6       // GPIO6 - управление сервоприводом (переворот лотков)
+
+// ==================== ИНТЕРВАЛЫ ЗАДАЧ (в миллисекундах) ====================
+#define SENSOR_INTERVAL 2000    // Опрос датчиков каждые 2 секунды
+#define PID_INTERVAL 100        // ПИД-регулирование каждые 100 мс (10 Гц)
+#define AI_INTERVAL 5000        // AI анализ каждые 5 секунд
+#define TURN_INTERVAL 7200000   // Переворот лотков каждые 2 часа (7 200 000 мс)
+
+// ==================== УСТАВКИ (целевые значения) ====================
+float T_setpoint = 25.0;    // Целевая температура: 25°C
+float H_setpoint = 60.0;    // Целевая влажность: 60%
+
+// ==================== ГЛОБАЛЬНЫЕ ОБЪЕКТЫ ====================
+Adafruit_SHT31 sht31;        // Объект датчика SHT31
+Adafruit_SCD40 scd40;        // Объект датчика SCD40
+Servo turnServo;             // Объект сервопривода
+BlynkTimer timer;            // Таймер для периодических задач (неблокирующий)
+
+// ==================== ОТФИЛЬТРОВАННЫЕ ЗНАЧЕНИЯ ====================
+float T_filtered = 0, H_filtered = 0, CO2_filtered = 0;  // После фильтрации
+float T_raw = 0, H_raw = 0, CO2_raw = 0;                 // Сырые данные с датчиков
+
+// ==================== ПИД-РЕГУЛЯТОРЫ ====================
+// PID (Пропорционально-Интегрально-Дифференциальный) регулятор
+float pid_heater = 0, pid_humidifier = 0;  // Выходные сигналы (0-255)
+float lastError_T = 0, integral_T = 0;     // Для температуры
+float lastError_H = 0, integral_H = 0;     // Для влажности
+
+// Коэффициенты PID для температуры (настройка методом проб)
+float Kp_T = 2.0, Ki_T = 0.5, Kd_T = 1.0;   // Пропорциональный, Интегральный, Дифференциальный
+
+// Коэффициенты PID для влажности
+float Kp_H = 1.5, Ki_H = 0.3, Kd_H = 0.8;
+
+// ==================== ПЕРЕМЕННЫЕ ДЛЯ AI ====================
+float T_prev = 0, H_prev = 0;   // Предыдущие значения (для расчёта производной)
+float dT_dt = 0, dH_dt = 0;     // Скорость изменения (производная по времени)
+
+// Переменные для отслеживания времени последних выполнений задач
+unsigned long last_sensor_time = 0;   // Последний опрос датчиков
+unsigned long last_pid_time = 0;      // Последний расчёт PID
+unsigned long last_ai_time = 0;       // Последний AI анализ
+unsigned long last_turn_time = 0;     // Последний переворот лотков
+
+// ==================== МЕДИАННЫЙ ФИЛЬТР ====================
+// Сглаживает данные, убирая случайные выбросы (помехи)
+#define FILTER_SIZE 5          // Размер буфера фильтра (5 измерений)
+float tempBuffer[FILTER_SIZE]; // Буфер температур
+float humBuffer[FILTER_SIZE];  // Буфер влажности
+float co2Buffer[FILTER_SIZE];  // Буфер CO2
+int bufferIndex = 0;           // Текущий индекс в буфере (кольцевой буфер)
+
+// ==================== ФУНКЦИЯ МЕДИАННОЙ ФИЛЬТРАЦИИ ====================
+// Принимает массив чисел и возвращает медиану (среднее по порядку значение)
+float medianFilter(float *buffer, int size) {
+  float sorted[size];          // Создаём копию массива
+  for(int i = 0; i < size; i++) sorted[i] = buffer[i];
+  
+  // Пузырьковая сортировка (простой метод сортировки)
+  for(int i = 0; i < size-1; i++) {
+    for(int j = i+1; j < size; j++) {
+      if(sorted[i] > sorted[j]) {
+        float temp = sorted[i];
+        sorted[i] = sorted[j];
+        sorted[j] = temp;
+      }
+    }
+  }
+  return sorted[size/2];       // Возвращаем центральный элемент
+}
+
+// Применяет фильтрацию ко всем трем параметрам
+void applyFilters() {
+  // Добавляем сырые данные в кольцевые буферы
+  tempBuffer[bufferIndex] = T_raw;
+  humBuffer[bufferIndex] = H_raw;
+  co2Buffer[bufferIndex] = CO2_raw;
+  bufferIndex = (bufferIndex + 1) % FILTER_SIZE;  // Циклический сдвиг индекса
+  
+  // Получаем отфильтрованные значения (медиана буфера)
+  T_filtered = medianFilter(tempBuffer, FILTER_SIZE);
+  H_filtered = medianFilter(humBuffer, FILTER_SIZE);
+  CO2_filtered = medianFilter(co2Buffer, FILTER_SIZE);
+}
+
+// ==================== ПИД-РЕГУЛЯТОР ====================
+// dt - время между вызовами (в секундах)
+float computePID(float error, float &integral, float &lastError, 
+                 float Kp, float Ki, float Kd, float dt) {
+  integral += error * dt;                          // Интегральная составляющая
+  float derivative = (error - lastError) / dt;     // Дифференциальная составляющая
+  float output = Kp * error + Ki * integral + Kd * derivative;  // Сумма составляющих
+  lastError = error;                               // Сохраняем ошибку для следующего шага
+  return constrain(output, 0, 255);                // Ограничиваем выход 0-255 (ШИМ)
+}
+
+// Обновление ПИД-регуляторов (вызывается каждые 100 мс)
+void updatePID() {
+  static float lastDT = 0.1;   // 100 мс в секундах (константа)
+  
+  // Вычисляем ошибку регулирования (разница между уставкой и текущим значением)
+  float Error_T = T_setpoint - T_filtered;
+  float Error_H = H_setpoint - H_filtered;
+  
+  // Получаем выходы ПИД-регуляторов (мощность нагрева и увлажнения)
+  pid_heater = computePID(Error_T, integral_T, lastError_T, Kp_T, Ki_T, Kd_T, lastDT);
+  pid_humidifier = computePID(Error_H, integral_H, lastError_H, Kp_H, Ki_H, Kd_H, lastDT);
+  
+  // Применяем ШИМ сигналы к выходам (канал 0 - ТЭН, канал 1 - увлажнитель)
+  ledcWrite(0, (int)pid_heater);
+  ledcWrite(1, (int)pid_humidifier);
+}
+
+// ==================== EDGE AI (ИНФЕРЕНС НА КРАЮ) ====================
+// Эмуляция работы модели машинного обучения XGBoost
+// В реальном проекте здесь нужно интегрировать TensorFlow Lite Micro
+int inferXGBoost(float features[6]) {
+  // Вектор признаков:
+  // [0] = T          - текущая температура
+  // [1] = dT/dt      - скорость изменения температуры
+  // [2] = H          - текущая влажность
+  // [3] = dH/dt      - скорость изменения влажности
+  // [4] = CO2        - уровень углекислого газа
+  // [5] = PWM_Heater - текущая мощность нагрева
+  
+  if(features[0] > 35.0) return 1;  // Код 1: Перегрев (опасность для яиц/растений)
+  if(features[0] < 10.0) return 2;  // Код 2: Переохлаждение
+  if(features[4] > 1200) return 3;  // Код 3: Высокий CO2 (плохая вентиляция)
+  if(features[1] > 2.0) return 4;   // Код 4: Резкий нагрев (авария нагревателя)
+  if(features[3] > 3.0) return 5;   // Код 5: Резкое увлажнение (неисправность)
+  if(features[2] > 85.0) return 6;  // Код 6: Высокая влажность (плесень)
+  return 0; // Код 0: Нормальный режим работы
+}
+
+// Режим защиты при обнаружении аварии
+void protectMode(int errorCode) {
+  // Аварийное отключение нагрева и увлажнения (безопасность)
+  ledcWrite(0, 0);
+  ledcWrite(1, 0);
+  
+  // Формируем сообщение об аварии
+  String msg = "⚠️ ALARM! Code: " + String(errorCode) + 
+               "\nT: " + String(T_filtered) + "°C" +
+               "\nH: " + String(H_filtered) + "%" +
+               "\nCO2: " + String(CO2_filtered) + "ppm";
+  
+  // Отправляем уведомление в Blynk
+  Blynk.logEvent("alarm", msg);
+  Blynk.virtualWrite(V10, errorCode);  // Отображаем код ошибки в дашборде
+}
+
+// ==================== МЕХАНИКА ПЕРЕВОРОТА ЛОТКОВ ====================
+// Поворачивает лотки на 180 градусов для равномерного прогрева
+void turnTrays() {
+  turnServo.attach(SERVO_PIN);   // Подключаем сервопривод
+  turnServo.write(0);            // Поворот в нулевое положение
+  delay(500);                    // Ждём 0.5 секунды
+  turnServo.write(180);          // Поворот в положение 180 градусов
+  delay(500);                    // Ждём 0.5 секунды
+  turnServo.detach();            // Отключаем сервопривод (экономия энергии)
+  
+  Blynk.virtualWrite(V11, millis());  // Записываем время последнего переворота
+}
+
+// ==================== ОПРОС ДАТЧИКОВ ====================
+// Читает сырые данные с датчиков и применяет фильтрацию
+void readSensors() {
+  // Читаем температуру и влажность с SHT31
+  T_raw = sht31.readTemperature();
+  H_raw = sht31.readHumidity();
+  
+  // Читаем CO2 с SCD40 (если данные доступны)
+  if(scd40.read()) {
+    CO2_raw = scd40.CO2;
+  }
+  
+  applyFilters();  // Применяем медианную фильтрацию
+  
+  // Отправляем отфильтрованные данные в Blynk (для отображения на дашборде)
+  Blynk.virtualWrite(V0, T_filtered);
+  Blynk.virtualWrite(V1, H_filtered);
+  Blynk.virtualWrite(V2, CO2_filtered);
+}
+
+// ==================== AI АНАЛИЗ ====================
+// Выполняет анализ данных с помощью Edge AI
+void aiTask() {
+  // Вычисляем скорость изменения параметров (производные)
+  // Деление на 5.0 потому что AI_INTERVAL = 5000 мс = 5 секунд
+  dT_dt = (T_filtered - T_prev) / 5.0;
+  dH_dt = (H_filtered - H_prev) / 5.0;
+  
+  // Сохраняем текущие значения для следующего шага
+  T_prev = T_filtered;
+  H_prev = H_filtered;
+  
+  // Формируем вектор признаков для модели машинного обучения
+  float features[6] = {T_filtered, dT_dt, H_filtered, dH_dt, CO2_filtered, pid_heater};
+  
+  // Выполняем инференс (получаем код состояния)
+  int stateCode = inferXGBoost(features);
+  
+  // Если обнаружена авария (код не 0) - включаем защитный режим
+  if(stateCode != 0) {
+    protectMode(stateCode);
+  }
+  
+  // Отправляем дополнительные данные для Python скрипта (аналитика)
+  Blynk.virtualWrite(V3, dT_dt);   // Скорость изменения температуры
+  Blynk.virtualWrite(V4, dH_dt);   // Скорость изменения влажности
+  Blynk.virtualWrite(V5, stateCode); // Текущий код состояния
+}
+
+// ==================== ОБРАБОТЧИКИ BLYNK ====================
+// Вызываются при получении данных из приложения Blynk
+
+BLYNK_WRITE(V6) {  // Приём уставки температуры с дашборда
+  T_setpoint = param.asFloat();  // Обновляем целевую температуру
+}
+
+BLYNK_WRITE(V7) {  // Приём уставки влажности с дашборда
+  H_setpoint = param.asFloat();  // Обновляем целевую влажность
+}
+
+// ==================== НАЧАЛЬНАЯ НАСТРОЙКА (SETUP) ====================
+void setup() {
+  Serial.begin(115200);  // Инициализация последовательного порта (отладка)
+  Wire.begin();          // Инициализация I2C шины
+  
+  // === ИНИЦИАЛИЗАЦИЯ ДАТЧИКОВ ===
+  if(!sht31.begin(0x44)) {           // Адрес SHT31 обычно 0x44 или 0x45
+    Serial.println("SHT31 not found!");  // Ошибка: датчик не обнаружен
+  }
+  if(!scd40.begin()) {               // SCD40 имеет фиксированный адрес
+    Serial.println("SCD40 not found!");
+  }
+  scd40.startPeriodicMeasurement();  // Запускаем периодические измерения CO2
+  
+  // === НАСТРОЙКА ШИМ (PWM) ===
+  // ledcSetup(канал, частота, разрешение)
+  ledcSetup(0, 1000, 8);     // Канал 0: 1 кГц, 8 бит (0-255)
+  ledcAttachPin(HEATER_PIN, 0);      // Привязываем пин ТЭНа к каналу 0
+  ledcSetup(1, 1000, 8);     // Канал 1: 1 кГц, 8 бит
+  ledcAttachPin(HUMIDIFIER_PIN, 1);  // Привязываем пин увлажнителя к каналу 1
+  
+  // === ПОДКЛЮЧЕНИЕ К BLYNK ===
+  Blynk.begin(BLYNK_AUTH_TOKEN, ssid, pass);  // Подключаемся к облаку Blynk
+  
+  // === НАСТРОЙКА ПЕРИОДИЧЕСКИХ ЗАДАЧ ===
+  // Таймеры выполняют функции без блокировки loop()
+  timer.setInterval(SENSOR_INTERVAL, readSensors);  // Опрос датчиков
+  timer.setInterval(PID_INTERVAL, updatePID);       // ПИД-регулирование
+  timer.setInterval(AI_INTERVAL, aiTask);          // AI анализ
+  timer.setInterval(TURN_INTERVAL, turnTrays);     // Переворот лотков
+}
+
+// ==================== ГЛАВНЫЙ ЦИКЛ ====================
+void loop() {
+  Blynk.run();   // Обработка событий Blynk (входящие команды, обновление данных)
+  timer.run();   // Запуск запланированных задач по таймеру
+  // Внимание: в loop() нет delay(), поэтому все задачи неблокирующие
+}
