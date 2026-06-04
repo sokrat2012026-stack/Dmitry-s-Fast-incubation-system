@@ -1,0 +1,296 @@
+# Импорт необходимых библиотек
+import requests           # Для HTTP запросов к Blynk API
+import pandas as pd       # Для работы с данными (DataFrame)
+import numpy as np        # Для математических операций
+import matplotlib.pyplot as plt  # Для построения графиков
+from datetime import datetime, timedelta  # Для работы с датой и временем
+from sklearn.ensemble import XGBoostRegressor  # Модель градиентного бустинга
+from sklearn.preprocessing import StandardScaler  # Нормализация данных
+import joblib             # Для сохранения/загрузки обученных моделей
+import time               # Для работы со временем
+
+# ==================== КОНФИГУРАЦИЯ BLYNK ====================
+# ВНИМАНИЕ: Замените на свои данные из Blynk Console!
+BLYNK_API_KEY = "YourBlynkApiKey"  # API ключ (получить в Blynk.Console -> Developer Tools)
+DEVICE_ID = "YourDeviceID"          # ID устройства в Blynk
+BASE_URL = f"https://blynk.cloud/external/api/get"  # URL API Blynk для GET запросов
+
+# Виртуальные пины (должны соответствовать пинам в прошивке ESP32)
+PIN_TEMP = "V0"      # Температура (отфильтрованная)
+PIN_HUM = "V1"       # Влажность (отфильтрованная)
+PIN_CO2 = "V2"       # Уровень CO2
+PIN_DTDT = "V3"      # Скорость изменения температуры (dT/dt)
+PIN_DHDT = "V4"      # Скорость изменения влажности (dH/dt)
+
+# ==================== ФУНКЦИЯ ЗАГРУЗКИ ДАННЫХ ИЗ BLYNK ====================
+def fetch_blynk_data(pin, hours=24):
+    """
+    Загружает исторические данные с Blynk за последние N часов
+    
+    Параметры:
+    - pin: виртуальный пин (например "V0")
+    - hours: количество часов истории (по умолчанию 24)
+    
+    Возвращает:
+    - pandas Series с индексом из времени и значениями
+    """
+    # Вычисляем временной диапазон
+    end_time = datetime.now()          # Текущее время
+    start_time = end_time - timedelta(hours=hours)  # N часов назад
+    
+    # Формируем URL запроса к Blynk API
+    # from и to - временные метки в Unix формате
+    url = f"{BASE_URL}?token={BLYNK_API_KEY}&{pin}&from={start_time.timestamp()}&to={end_time.timestamp()}"
+    
+    try:
+        # Выполняем GET запрос
+        response = requests.get(url)
+        data = response.json()  # Парсим JSON ответ
+        
+        # Извлекаем временные метки и значения
+        times = []
+        values = []
+        for entry in data:
+            times.append(datetime.fromtimestamp(entry[0]))  # Преобразуем Unix time в datetime
+            values.append(entry[1])  # Значение параметра
+        
+        # Возвращаем как Series с временным индексом
+        return pd.Series(values, index=times)
+    except Exception as e:
+        print(f"Ошибка загрузки {pin}: {e}")
+        return pd.Series()  # Возвращаем пустой Series при ошибке
+
+# ==================== КЛАСС ДЛЯ ПРОГНОЗИРОВАНИЯ ====================
+class PredictiveMonitor:
+    """
+    Класс для обучения моделей машинного обучения и прогнозирования
+    Использует XGBoost (градиентный бустинг) для временных рядов
+    """
+    
+    def __init__(self):
+        self.model_T = None      # Модель для температуры
+        self.model_H = None      # Модель для влажности
+        self.model_CO2 = None    # Модель для CO2
+        self.scaler = StandardScaler()  # Нормализатор данных (Z-score)
+        
+    def train_models(self, df):
+        """
+        Обучение моделей XGBoost на исторических данных
+        
+        Параметры:
+        - df: DataFrame с колонками 'T', 'H', 'CO2'
+        """
+        # === СОЗДАНИЕ ПРИЗНАКОВ (FEATURE ENGINEERING) ===
+        # Лаговые признаки (значения в прошлом) - для учёта автокорреляции
+        for lag in [1, 2, 3, 6, 12]:
+            # Сдвигаем значения назад на lag шагов
+            df[f'T_lag_{lag}'] = df['T'].shift(lag)      # Температура lag шагов назад
+            df[f'H_lag_{lag}'] = df['H'].shift(lag)      # Влажность lag шагов назад
+            df[f'CO2_lag_{lag}'] = df['CO2'].shift(lag)  # CO2 lag шагов назад
+        
+        # Скользящие средние (MA - Moving Average) - для сглаживания тренда
+        df['T_ma3'] = df['T'].rolling(3).mean()   # Среднее за 3 последних точки
+        df['H_ma3'] = df['H'].rolling(3).mean()   # Среднее за 3 последних точки
+        df['CO2_ma3'] = df['CO2'].rolling(3).mean()  # Среднее за 3 последних точки
+        
+        # Удаляем строки с пропущенными значениями (NaN)
+        df = df.dropna()
+        
+        # Определяем список признаков (все колонки с lag или ma в названии)
+        feature_cols = [col for col in df.columns if 'lag' in col or 'ma' in col]
+        X = df[feature_cols]              # Матрица признаков
+        y_T = df['T']                     # Целевая переменная (температура)
+        y_H = df['H']                     # Целевая переменная (влажность)
+        y_CO2 = df['CO2']                 # Целевая переменная (CO2)
+        
+        # === ОБУЧЕНИЕ МОДЕЛЕЙ ===
+        print(f"Обучаем модели на {len(X)} примерах с {len(feature_cols)} признаками")
+        
+        # Создаём модели XGBoost
+        # n_estimators=100 - количество деревьев в ансамбле
+        # max_depth=5 - максимальная глубина дерева (предотвращает переобучение)
+        self.model_T = XGBoostRegressor(n_estimators=100, max_depth=5, random_state=42)
+        self.model_H = XGBoostRegressor(n_estimators=100, max_depth=5, random_state=42)
+        self.model_CO2 = XGBoostRegressor(n_estimators=100, max_depth=5, random_state=42)
+        
+        # Обучаем модели
+        self.model_T.fit(X, y_T)      # Обучение модели температуры
+        self.model_H.fit(X, y_H)      # Обучение модели влажности
+        self.model_CO2.fit(X, y_CO2)  # Обучение модели CO2
+        
+        # === СОХРАНЕНИЕ МОДЕЛЕЙ НА ДИСК ===
+        # Модели сохраняются для последующего использования без переобучения
+        joblib.dump(self.model_T, 'model_T.pkl')
+        joblib.dump(self.model_H, 'model_H.pkl')
+        joblib.dump(self.model_CO2, 'model_CO2.pkl')
+        print("Модели сохранены на диск (model_T.pkl, model_H.pkl, model_CO2.pkl)")
+        
+    def predict_future(self, df, steps=12, interval_min=5):
+        """
+        Прогнозирование будущих значений на steps шагов вперёд
+        
+        Параметры:
+        - df: исторические данные
+        - steps: количество шагов прогноза (по умолчанию 12)
+        - interval_min: интервал между шагами в минутах (по умолчанию 5)
+        
+        Возвращает:
+        - словарь с временными метками и прогнозами T, H, CO2
+        """
+        # Берём последнюю строку как начальную точку для прогноза
+        last_row = df.iloc[-1:].copy()
+        predictions_T = []   # Список для прогнозов температуры
+        predictions_H = []   # Список для прогнозов влажности
+        predictions_CO2 = [] # Список для прогнозов CO2
+        
+        print(f"Формируем прогноз на {steps} шагов вперёд (каждые {interval_min} мин)...")
+        
+        # Последовательно прогнозируем каждый следующий шаг
+        for step in range(steps):
+            # Подготавливаем признаки для текущего шага
+            features = self._prepare_features(last_row)
+            
+            # Делаем прогноз с помощью обученных моделей
+            pred_T = self.model_T.predict(features)[0]      # Прогноз температуры
+            pred_H = self.model_H.predict(features)[0]      # Прогноз влажности
+            pred_CO2 = self.model_CO2.predict(features)[0]  # Прогноз CO2
+            
+            # Сохраняем прогнозы
+            predictions_T.append(pred_T)
+            predictions_H.append(pred_H)
+            predictions_CO2.append(pred_CO2)
+            
+            # Обновляем last_row: используем прогноз как фактические данные
+            # для следующего шага (авторегрессия)
+            new_row = last_row.iloc[-1:].copy()
+            new_row['T'] = pred_T
+            new_row['H'] = pred_H
+            new_row['CO2'] = pred_CO2
+            last_row = pd.concat([last_row, new_row])
+        
+        # Формируем временные метки для прогнозов
+        future_times = [datetime.now() + timedelta(minutes=interval_min*(i+1)) 
+                       for i in range(steps)]
+        
+        # Возвращаем результат в виде словаря
+        return {
+            'time': future_times,
+            'T': predictions_T,
+            'H': predictions_H,
+            'CO2': predictions_CO2
+        }
+    
+    def _prepare_features(self, df):
+        """
+        Подготовка признаков для прогноза.
+        Внимание: это упрощённая версия, в реальном проекте нужно
+        пересоздавать все лаги и скользящие средние на основе прогнозов.
+        """
+        # Для упрощения используем только основные лаги
+        # В полноценной реализации нужно динамически создавать все признаки
+        return df[['T_lag_1', 'H_lag_1', 'CO2_lag_1', 'T_ma3']].values[-1:]
+
+# ==================== ФУНКЦИЯ ВИЗУАЛИЗАЦИИ ====================
+def plot_predictions(historical, predictions):
+    """
+    Построение графика с историческими данными и прогнозами
+    
+    Параметры:
+    - historical: DataFrame с историческими данными
+    - predictions: словарь с прогнозами
+    """
+    # Создаём фигуру с 3 подграфиками (температура, влажность, CO2)
+    fig, axes = plt.subplots(3, 1, figsize=(14, 10), sharex=True)
+    
+    # === ГРАФИК 1: ТЕМПЕРАТУРА ===
+    axes[0].plot(historical.index, historical['T'], 'b-', 
+                 label='Исторические данные', linewidth=2)
+    axes[0].plot(predictions['time'], predictions['T'], 'r--', 
+                 label='Прогноз', linewidth=2, marker='o')
+    axes[0].axhline(y=25, color='g', linestyle=':', 
+                    label='Уставка T=25°C')  # Горизонтальная линия уставки
+    axes[0].set_ylabel('Температура (°C)')
+    axes[0].legend(loc='best')
+    axes[0].grid(True, alpha=0.3)  # Включаем сетку с прозрачностью 30%
+    
+    # === ГРАФИК 2: ВЛАЖНОСТЬ ===
+    axes[1].plot(historical.index, historical['H'], 'b-', 
+                 label='Исторические данные', linewidth=2)
+    axes[1].plot(predictions['time'], predictions['H'], 'r--', 
+                 label='Прогноз', linewidth=2, marker='o')
+    axes[1].axhline(y=60, color='g', linestyle=':', 
+                    label='Уставка H=60%')
+    axes[1].set_ylabel('Влажность (%)')
+    axes[1].legend(loc='best')
+    axes[1].grid(True, alpha=0.3)
+    
+    # === ГРАФИК 3: УРОВЕНЬ CO2 ===
+    axes[2].plot(historical.index, historical['CO2'], 'b-', 
+                 label='Исторические данные', linewidth=2)
+    axes[2].plot(predictions['time'], predictions['CO2'], 'r--', 
+                 label='Прогноз', linewidth=2, marker='o')
+    axes[2].axhline(y=800, color='orange', linestyle=':', 
+                    label='Порог CO2=800ppm')  # Предупреждение при превышении
+    axes[2].set_ylabel('CO2 (ppm)')
+    axes[2].set_xlabel('Время')
+    axes[2].legend(loc='best')
+    axes[2].grid(True, alpha=0.3)
+    
+    # Общий заголовок графика
+    plt.suptitle('Прогнозирование параметров инкубатора (XGBoost)', fontsize=16)
+    plt.xticks(rotation=45)  # Поворачиваем подписи времени на 45 градусов
+    plt.tight_layout()       # Автоматическая настройка отступов
+    plt.show()               # Отображаем график
+    
+    print("График успешно построен и отображён")
+
+# ==================== ОСНОВНАЯ ФУНКЦИЯ ====================
+def main():
+    """
+    Главная функция скрипта:
+    1. Загружает данные из Blynk
+    2. Обучает модели XGBoost
+    3. Делает прогноз
+    4. Визуализирует результат
+    5. Сохраняет прогноз в CSV файл
+    """
+    print("=" * 50)
+    print("ЗАПУСК СКРИПТА ПРОГНОЗИРОВАНИЯ")
+    print("=" * 50)
+    
+    # Шаг 1: Загрузка данных из Blynk
+    print("\n1. Загрузка данных из Blynk...")
+    T_data = fetch_blynk_data(PIN_TEMP, hours=48)   # Температура за 48 часов
+    H_data = fetch_blynk_data(PIN_HUM, hours=48)    # Влажность за 48 часов
+    CO2_data = fetch_blynk_data(PIN_CO2, hours=48)  # CO2 за 48 часов
+    
+    # Объединяем данные в один DataFrame
+    df = pd.DataFrame({
+        'T': T_data,
+        'H': H_data,
+        'CO2': CO2_data
+    }).dropna()  # Удаляем строки с пропусками
+    
+    # Проверяем, достаточно ли данных для обучения
+    if len(df) < 50:
+        print(f"ОШИБКА: Недостаточно данных для обучения (только {len(df)} точек)")
+        print("Требуется минимум 50 точек данных")
+        return
+    
+    print(f"✓ Загружено {len(df)} точек данных за период с {df.index[0]} по {df.index[-1]}")
+    
+    # Шаг 2: Обучение моделей
+    print("\n2. Обучение моделей XGBoost...")
+    monitor = PredictiveMonitor()
+    monitor.train_models(df)
+    print("✓ Модели успешно обучены")
+    
+    # Шаг 3: Прогнозирование
+    print("\n3. Формирование прогноза...")
+    # Прогноз на 1 час вперёд (12 шагов по 5 минут)
+    predictions = monitor.predict_future(df, steps=12, interval_min=5)
+    print("✓ Прогноз сформирован")
+    
+    # Шаг 4: Визуализация
+    print("\n4. Построение графика...")
+    plot_predictions(df,
